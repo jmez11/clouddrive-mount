@@ -791,7 +791,7 @@ public sealed class CloudDriveFileSystem : FileSystemBase, IDisposable
         host.UnicodeOnDisk = true;
         host.PersistentAcls = true;
         host.PostCleanupWhenModifiedOnly = true;
-        host.PassQueryDirectoryPattern = true;
+        host.PassQueryDirectoryPattern = false;
         host.FlushAndPurgeOnCleanup = true;
         host.VolumeCreationTime = (ulong)DateTime.UtcNow.ToFileTimeUtc();
         host.VolumeSerialNumber = (uint)(_config.Id.GetHashCode() & 0x7FFFFFFF);

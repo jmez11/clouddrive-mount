@@ -33,6 +33,10 @@ public partial class MainWindow : Window
     {
         InitializeComponent();
 
+        var ver = System.Reflection.Assembly.GetExecutingAssembly().GetName().Version;
+        if (ver != null)
+            Title = $"CloudDrive Mount v{ver.Major}.{ver.Minor}.{ver.Build}";
+
         _configStore = configStore;
         _mountManager = new DriveMountManager();
         _drives = _configStore.LoadDrives();
