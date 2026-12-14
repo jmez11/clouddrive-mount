@@ -767,7 +767,7 @@ public sealed class CloudDriveFileSystem : FileSystemBase, IDisposable
 
     public override int ExceptionHandler(Exception ex)
     {
-        if (ex is UnauthorizedAccessException)
+        if (ex is UnauthorizedAccessException or Renci.SshNet.Common.SftpPermissionDeniedException)
             return STATUS_ACCESS_DENIED;
         if (ex is FileNotFoundException or DirectoryNotFoundException)
             return STATUS_OBJECT_NAME_NOT_FOUND;
@@ -897,16 +897,17 @@ public sealed class CloudDriveFileSystem : FileSystemBase, IDisposable
         if (GetCachedOrFetchItem(vpath) != null)
             return STATUS_OBJECT_NAME_COLLISION;
 
+        // WinFsp otherwise uppercases the name for later callbacks on case-insensitive mounts.
+        NormalizedName = FileName;
         bool isDirectory = 0 != (CreateOptions & FILE_DIRECTORY_FILE);
         var nowUtc = DateTime.UtcNow;
         var nowFt = (ulong)nowUtc.ToFileTimeUtc();
 
-        if (SecurityDescriptor != null && SecurityDescriptor.Length > 0)
-            _customAclCache[vpath] = SecurityDescriptor;
-
         if (isDirectory)
         {
             _provider.CreateDirectoryAsync(vpath).GetAwaiter().GetResult();
+            if (SecurityDescriptor != null && SecurityDescriptor.Length > 0)
+                _customAclCache[vpath] = SecurityDescriptor;
             InvalidatePathAndParent(vpath);
             var newDirItem = new CloudItemInfo(VirtualPathHelper.GetFileName(vpath), vpath, true, 0, nowUtc, nowUtc, nowUtc);
             _itemCache[vpath] = (nowUtc, newDirItem);
@@ -930,6 +931,8 @@ public sealed class CloudDriveFileSystem : FileSystemBase, IDisposable
             var stream = new FileStream(tempPath, FileMode.Create, FileAccess.ReadWrite, FileShare.ReadWrite);
             // Upload initial empty placeholder and cache item so immediate GetSecurityByName succeeds
             _provider.UploadFileAsync(vpath, stream).GetAwaiter().GetResult();
+            if (SecurityDescriptor != null && SecurityDescriptor.Length > 0)
+                _customAclCache[vpath] = SecurityDescriptor;
             InvalidatePathAndParent(vpath);
             var newFileItem = new CloudItemInfo(VirtualPathHelper.GetFileName(vpath), vpath, false, 0, nowUtc, nowUtc, nowUtc);
             _itemCache[vpath] = (nowUtc, newFileItem);
@@ -985,6 +988,8 @@ public sealed class CloudDriveFileSystem : FileSystemBase, IDisposable
         if (item == null)
             return STATUS_OBJECT_NAME_NOT_FOUND;
 
+        vpath = item.FullPath;
+        NormalizedName = vpath.Replace('/', '\\');
         FillFileInfoFromCloudItem(item, _config.ReadOnly, out var baseInfo);
 
         if (item.IsDirectory)
@@ -1410,7 +1415,10 @@ public sealed class CloudDriveFileSystem : FileSystemBase, IDisposable
         if (_config.ReadOnly)
             return STATUS_MEDIA_WRITE_PROTECTED;
 
+        var ctx = (OpenHandleContext)FileDesc0;
         var oldVPath = ToVirtualPath(FileName);
+        if (string.Equals(oldVPath, ctx.VirtualPath, StringComparison.OrdinalIgnoreCase))
+            oldVPath = ctx.VirtualPath;
         var newVPath = ToVirtualPath(NewFileName);
 
         if (string.Equals(oldVPath, newVPath, StringComparison.OrdinalIgnoreCase))
@@ -1419,7 +1427,6 @@ public sealed class CloudDriveFileSystem : FileSystemBase, IDisposable
         if (!ReplaceIfExists && GetCachedOrFetchItem(newVPath) != null)
             return STATUS_OBJECT_NAME_COLLISION;
 
-        var ctx = (OpenHandleContext)FileDesc0;
         try
         {
             if (ctx.IsDirty)

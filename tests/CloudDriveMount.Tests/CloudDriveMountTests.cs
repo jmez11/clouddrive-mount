@@ -460,6 +460,35 @@ public class CloudDriveMountTests
     }
 
     [Fact]
+    public void CloudDriveFileSystem_ReportsSftpPermissionDeniedAsAccessDenied()
+    {
+        using var provider = new InMemoryCloudStorageProvider();
+        using var fs = new CloudDriveFileSystem(new DriveConfig { Protocol = StorageProtocol.Sftp }, provider);
+        Assert.Equal(FileSystemBase.STATUS_ACCESS_DENIED,
+            fs.ExceptionHandler(new Renci.SshNet.Common.SftpPermissionDeniedException("Permission denied")));
+    }
+
+    [Fact]
+    public void CloudDriveFileSystem_PreservesNewFolderCaseThroughReopenAndRename()
+    {
+        using var provider = new InMemoryCloudStorageProvider();
+        using var fs = new CloudDriveFileSystem(new DriveConfig { Protocol = StorageProtocol.Sftp }, provider);
+        const string original = @"\New folder";
+        const string upper = @"\NEW FOLDER";
+        Assert.Equal(FileSystemBase.STATUS_SUCCESS, fs.Create(original, FileSystemBase.FILE_DIRECTORY_FILE,
+            0, (uint)FileAttributes.Directory, null!, 0, out var node, out var handle, out _, out var created));
+        fs.Close(node, handle);
+        Assert.Equal(original, created);
+
+        Assert.Equal(FileSystemBase.STATUS_SUCCESS, fs.Open(upper, FileSystemBase.FILE_DIRECTORY_FILE,
+            0, out node, out handle, out _, out var opened));
+        Assert.Equal(original, opened);
+        Assert.Equal(FileSystemBase.STATUS_SUCCESS, fs.Rename(node, handle, upper, @"\Project", false));
+        fs.Close(node, handle);
+        Assert.Equal("/New folder", provider.LastRenameSource);
+    }
+
+    [Fact]
     public void CloudDriveFileSystem_PerformsFullReadWriteDeleteRenameAndPublicAcl()
     {
         var cfg = new DriveConfig
@@ -969,8 +998,11 @@ public class CloudDriveMountTests
             return Task.CompletedTask;
         }
 
+        public string? LastRenameSource { get; private set; }
+
         public Task RenameAsync(string oldVirtualPath, string newVirtualPath, bool overwrite, CancellationToken cancellationToken = default)
         {
+            LastRenameSource = oldVirtualPath;
             var oldNorm = VirtualPathHelper.NormalizeVirtualPath(oldVirtualPath);
             var newNorm = VirtualPathHelper.NormalizeVirtualPath(newVirtualPath);
             if (_files.Remove(oldNorm, out var entry))
