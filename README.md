@@ -2,6 +2,18 @@
 
 A native .NET 8 + WinFsp Windows desktop and System Tray application for mounting **SFTP**, **FTP/FTPS**, **WebDAV**, **Google Drive**, and **Cloudflare R2** as full Read/Write virtual drives (`W:`, `X:`, etc.), complete with custom Windows Explorer drive icons, native `cloudflared` tunnel/access proxying, and **Local Disk + Public** mounting for Windows Explorer LAN SMB sharing (`\\ComputerName\<drive>`).
 
+## Install on Windows x64
+
+Download [the latest release ZIP](https://github.com/jmez11/clouddrive-mount/releases/latest/download/CloudDriveMount-win-x64.zip), extract it, and run `CloudDriveMount.exe`. If the app reports that WinFsp is missing, select **Install Bundled WinFsp Driver**.
+
+The [WinGet submission](https://github.com/microsoft/winget-pkgs/pull/505940) is pending. Once the package appears in the community catalog, install it with WinFsp and launch it from a new terminal.
+
+```powershell
+winget install --id OceansideVR.CloudDriveMount --exact --source winget
+```
+
+See [Getting started](docs/getting-started.md) for launch, upgrade, and uninstall instructions.
+
 ## Features
 
 - **5 Native Read/Write Storage Providers**:

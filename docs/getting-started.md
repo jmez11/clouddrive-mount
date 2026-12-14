@@ -5,13 +5,29 @@ title: Getting started
 
 ## Requirements
 
-64-bit Windows 10 or 11. The app is self-contained — you don't need to install .NET separately. WinFsp (the virtual filesystem driver) is bundled and installed automatically if it's missing.
+Use Windows 10 or 11 on x64. The app includes the .NET runtime. Mounting drives requires WinFsp, a filesystem driver. Windows may ask for administrator approval to install the driver.
 
-## Install
+## Install from GitHub
 
 1. Download `CloudDriveMount-win-x64.zip` from [GitHub Releases](https://github.com/jmez11/clouddrive-mount/releases).
 2. Extract it anywhere you like.
-3. Run `CloudDriveMount.exe`. There is no installer.
+3. Run `CloudDriveMount.exe`. If the driver is missing, select **Install Bundled WinFsp Driver**.
+
+## Install with WinGet
+
+The [WinGet submission](https://github.com/microsoft/winget-pkgs/pull/505940) is pending. If WinGet reports no matching package, use the GitHub ZIP above.
+
+Once published, the following command installs the portable app and requests `WinFsp.WinFsp` as a dependency.
+
+```powershell
+winget install --id OceansideVR.CloudDriveMount --exact --source winget
+```
+
+Open a new terminal and run `CloudDriveMount`. To upgrade, choose **Quit & Unmount All** first, then run the following command.
+
+```powershell
+winget upgrade --id OceansideVR.CloudDriveMount --exact --source winget
+```
 
 The app lives in the system tray. Open it from the tray icon to manage your drives.
 
@@ -31,7 +47,13 @@ To keep the app's settings next to the executable instead of in `%ProgramData%`,
 
 ## Uninstall
 
-Disconnect your drives, then delete the folder you extracted the app into. To remove everything, also delete:
+Choose **Quit & Unmount All**. For a ZIP installation, back up any portable `drives.json` before deleting the extracted folder. For a WinGet installation, run the following command.
+
+```powershell
+winget uninstall --id OceansideVR.CloudDriveMount --exact
+```
+
+Other applications may still need WinFsp. Leave it installed if you use it elsewhere. To remove saved settings and cached files, you can also delete the following items.
 
 - `%ProgramData%\CloudDriveMount\drives.json` (your drive configuration)
 - `%TEMP%\CloudDriveMountCache` (cached files)

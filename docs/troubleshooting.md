@@ -5,7 +5,13 @@ title: Troubleshooting
 
 ## WinFsp isn't installed
 
-WinFsp is bundled with the app and installed automatically if it's missing. If the bundled installer can't be found, the app opens the WinFsp download page instead — install WinFsp from there and try mounting again.
+For ZIP installations, extract the whole archive so `winfsp.msi` is next to the executable, then select **Install Bundled WinFsp Driver**. You can also install the driver directly with WinGet.
+
+```powershell
+winget install --id WinFsp.WinFsp --exact --source winget
+```
+
+Restart CloudDrive Mount after the driver installation finishes.
 
 ## A drive won't mount
 

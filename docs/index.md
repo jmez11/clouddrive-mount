@@ -26,7 +26,7 @@ It runs in the system tray, reconnects your drives when Windows starts, and work
 
 ## Quick start
 
-1. Download `CloudDriveMount-win-x64.zip` from [GitHub Releases](https://github.com/jmez11/clouddrive-mount/releases), extract it, and run `CloudDriveMount.exe`. WinFsp is bundled and installed automatically if it's missing.
+1. [Install CloudDrive Mount](getting-started.html) from the release ZIP and run `CloudDriveMount.exe`. If WinFsp is missing, select **Install Bundled WinFsp Driver**. See the [WinGet instructions](getting-started.html#install-with-winget) for catalog availability.
 2. Add a drive: pick a letter, a protocol, and your server details.
 3. Click Connect — the drive appears in Explorer.
 
