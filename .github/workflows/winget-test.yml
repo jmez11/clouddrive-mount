@@ -18,23 +18,37 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $true
           $id = 'OceansideVR.CloudDriveMount'
-          $version = '0.1.20'
+          $version = '0.1.21'
           $manifest = 'winget-test'
           winget --version
           winget settings --enable LocalManifestFiles
           winget install --manifest $manifest --dependency-source winget --accept-source-agreements --accept-package-agreements --disable-interactivity
           winget list --id WinFsp.WinFsp --exact --source winget
           Get-Service WinFsp.Launcher
-          winget list --name "CloudDrive Mount" --accept-source-agreements
+          Write-Host "Installed WinFsp and app"
+      - name: Verify portable alias and launch the application
+        shell: pwsh
+        run: |
+          $version = '0.1.21'
+          $links = @("$env:LOCALAPPDATA\Microsoft\WinGet\Links","$env:ProgramFiles\WinGet\Links")
+          $env:PATH = (($links -join ';') + ';' + $env:PATH)
+          Get-Command CloudDriveMount.exe
           $exe = Get-ChildItem "$env:LOCALAPPDATA\Microsoft\WinGet\Packages","$env:ProgramFiles\WinGet\Packages" -Filter CloudDriveMount.exe -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
           if (!$exe -or !$exe.VersionInfo.ProductVersion.StartsWith("$version+")) { throw 'Installed version mismatch' }
-          $app = Start-Process -FilePath $exe.FullName -PassThru -WindowStyle Hidden
+          $app = Start-Process -FilePath $exe.FullName -PassThru -WindowStyle Normal
           Start-Sleep 10
           if ($app.HasExited) { throw "Application exited with code $($app.ExitCode)" }
           $app.Refresh()
           Write-Host "Application started: $($app.MainWindowTitle)"
           if ($app.MainWindowTitle -ne "CloudDrive Mount v$version") { throw "Unexpected application window" }
           Stop-Process -Id $app.Id
-          winget uninstall --name "CloudDrive Mount" --exact --disable-interactivity
+          $exe.FullName | Set-Content "$env:RUNNER_TEMP\installed-path.txt"
+      - name: Uninstall the local package
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $exe = Get-Item (Get-Content "$env:RUNNER_TEMP\installed-path.txt")
+          winget uninstall --manifest winget-test --disable-interactivity --accept-source-agreements
           if (Test-Path $exe.FullName) { throw 'Uninstall left executable behind' }
+
 
