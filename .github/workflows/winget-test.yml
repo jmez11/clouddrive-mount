@@ -1,0 +1,39 @@
+name: Test WinGet installation
+on:
+  push:
+    branches: [codex/winget-install-test]
+permissions:
+  contents: read
+jobs:
+  install:
+    runs-on: windows-2025
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install portable package and its WinFsp dependency
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $id = 'OceansideVR.CloudDriveMount'
+          $version = '0.1.20'
+          $manifest = 'winget-test'
+          winget --version
+          winget settings --enable LocalManifestFiles
+          winget validate --manifest $manifest
+          winget install --manifest $manifest --dependency-source winget --accept-source-agreements --accept-package-agreements --disable-interactivity
+          winget list --id WinFsp.WinFsp --exact --source winget
+          Get-Service WinFsp.Launcher
+          winget list --id $id --exact --source winget
+          $exe = Get-ChildItem "$env:LOCALAPPDATA\Microsoft\WinGet\Packages","$env:ProgramFiles\WinGet\Packages" -Filter CloudDriveMount.exe -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
+          if (!$exe -or !$exe.VersionInfo.ProductVersion.StartsWith("$version+")) { throw 'Installed version mismatch' }
+          $app = Start-Process -FilePath $exe.FullName -PassThru -WindowStyle Hidden
+          Start-Sleep 10
+          if ($app.HasExited) { throw "Application exited with code $($app.ExitCode)" }
+          $app.Refresh()
+          Write-Host "Application started: $($app.MainWindowTitle)"
+          Stop-Process -Id $app.Id
+          winget uninstall --id $id --exact --source winget --disable-interactivity
+          if (Test-Path $exe.FullName) { throw 'Uninstall left executable behind' }
