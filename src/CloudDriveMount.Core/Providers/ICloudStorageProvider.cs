@@ -28,6 +28,12 @@ public interface ICloudStorageProvider : IDisposable
         remove { }
     }
 
+    /// <summary>
+    /// True when a new or replaced file becomes visible only after its whole upload succeeded.
+    /// The file system then creates no empty placeholder file before the content is there.
+    /// </summary>
+    bool UploadsAppearOnlyWhenComplete => false;
+
     Task ConnectAsync(CancellationToken cancellationToken = default);
     Task<CloudVolumeQuota> GetQuotaAsync(CancellationToken cancellationToken = default);
     Task<CloudItemInfo?> GetItemAsync(string virtualPath, CancellationToken cancellationToken = default);

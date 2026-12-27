@@ -21,6 +21,10 @@ Sign-in uses OAuth 2.0 with PKCE and a loopback redirect on your own computer â€
 
 Your access and refresh tokens are stored encrypted on your device (Windows DPAPI) and sent only to Google. Expired tokens are refreshed automatically; if a refresh fails, the app recovers by signing in again on the next attempt.
 
+## Large files
+
+Files are uploaded with Google's resumable protocol. After a dropped connection the upload continues from the last byte Google confirmed. A new file appears in Google Drive only when it is complete, and an existing file keeps its old content until the new content has fully arrived.
+
 ## Google Docs, Sheets, and Slides
 
 Native Google files can't be downloaded as regular files, so they appear on the mounted drive as `.url` Internet shortcuts. Opening one opens the document in your browser.

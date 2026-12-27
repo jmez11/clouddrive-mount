@@ -158,7 +158,8 @@ public sealed class FtpStorageProvider : ICloudStorageProvider
         try
         {
             var client = await EnsureConnectedLockedAsync(cancellationToken);
-            await client.DownloadStream(destination, remotePath, token: cancellationToken);
+            if (!await client.DownloadStream(destination, remotePath, token: cancellationToken))
+                throw new IOException($"FTP download failed: {remotePath}");
         }
         finally
         {
@@ -203,7 +204,9 @@ public sealed class FtpStorageProvider : ICloudStorageProvider
         {
             var client = await EnsureConnectedLockedAsync(cancellationToken);
             source.Position = 0;
-            await client.UploadStream(source, remotePath, FtpRemoteExists.Overwrite, createRemoteDir: true, token: cancellationToken);
+            var status = await client.UploadStream(source, remotePath, FtpRemoteExists.Overwrite, createRemoteDir: true, token: cancellationToken);
+            if (status == FtpStatus.Failed)
+                throw new IOException($"FTP upload failed: {remotePath}");
         }
         finally
         {

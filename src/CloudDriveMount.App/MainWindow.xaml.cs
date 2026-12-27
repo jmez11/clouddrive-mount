@@ -6,6 +6,7 @@ using CloudDriveMount.App.Helpers;
 using CloudDriveMount.App.Services;
 using CloudDriveMount.App.Views;
 using CloudDriveMount.Core.Models;
+using CloudDriveMount.Core.Providers;
 using CloudDriveMount.Core.Services;
 using Application = System.Windows.Application;
 using Brushes = System.Windows.Media.Brushes;
@@ -62,6 +63,15 @@ public partial class MainWindow : Window
             connectAll: ConnectAllDrivesAsync,
             disconnectAll: DisconnectAllDrivesAsync,
             exitApplication: () => Dispatcher.Invoke(PerformExitApplication));
+
+        _mountManager.UploadStatusChanged += (drive, notice) =>
+        {
+            var name = VirtualPathHelper.GetFileName(notice.VirtualPath);
+            if (notice.Succeeded)
+                _trayService.ShowNotification("Upload Finished", $"{name} is now on {drive.Label}. {notice.Message}");
+            else
+                _trayService.ShowNotification("Upload Failed", $"{name} is not on {drive.Label} yet. It is kept on this PC and will be retried. {notice.Message}");
+        };
 
         RefreshEnvironmentBanner();
         RebuildDriveCards();

@@ -29,6 +29,9 @@ public sealed class WebDavStorageProvider : ICloudStorageProvider
 
     private readonly DriveConfig _config;
     private readonly HttpClient _http;
+    // Same connections without a limit on total duration: file bodies use a no-progress timeout instead.
+    private readonly HttpClient _transferHttp;
+    private readonly TimeSpan _stallTimeout;
     private readonly string _baseUri;
     private readonly ConcurrentDictionary<string, string> _activeLockTokens = new(StringComparer.OrdinalIgnoreCase);
 
@@ -53,6 +56,8 @@ public sealed class WebDavStorageProvider : ICloudStorageProvider
         {
             Timeout = TimeSpan.FromSeconds(Math.Clamp(config.TimeoutSeconds, 10, 600))
         };
+        _transferHttp = new HttpClient(handler, disposeHandler: false) { Timeout = Timeout.InfiniteTimeSpan };
+        _stallTimeout = TransferWatchdog.StallTimeoutFor(config.TimeoutSeconds);
 
         if (!config.Anonymous && !string.IsNullOrWhiteSpace(config.Username))
         {
@@ -65,6 +70,11 @@ public sealed class WebDavStorageProvider : ICloudStorageProvider
         foreach (var kv in CloudflaredTunnelManager.GetServiceTokenHeaders(config))
         {
             _http.DefaultRequestHeaders.TryAddWithoutValidation(kv.Key, kv.Value);
+        }
+
+        foreach (var header in _http.DefaultRequestHeaders)
+        {
+            _transferHttp.DefaultRequestHeaders.TryAddWithoutValidation(header.Key, header.Value);
         }
     }
 
@@ -253,7 +263,9 @@ public sealed class WebDavStorageProvider : ICloudStorageProvider
     {
         using var resp = await _http.GetAsync(BuildTargetUri(virtualPath), HttpCompletionOption.ResponseHeadersRead, cancellationToken);
         resp.EnsureSuccessStatusCode();
-        await resp.Content.CopyToAsync(destination, cancellationToken);
+        using var watchdog = new TransferWatchdog(_stallTimeout, cancellationToken);
+        await using var body = await resp.Content.ReadAsStreamAsync(cancellationToken);
+        await watchdog.CopyAsync(body, destination);
     }
 
     public async Task<int> ReadFileRangeAsync(
@@ -273,28 +285,22 @@ public sealed class WebDavStorageProvider : ICloudStorageProvider
         resp.EnsureSuccessStatusCode();
 
         using var s = await resp.Content.ReadAsStreamAsync(cancellationToken);
-        int totalRead = 0;
-        while (totalRead < count)
-        {
-            int read = await s.ReadAsync(buffer.AsMemory(bufferOffset + totalRead, count - totalRead), cancellationToken);
-            if (read == 0) break;
-            totalRead += read;
-        }
-        return totalRead;
+        using var watchdog = new TransferWatchdog(_stallTimeout, cancellationToken);
+        return await watchdog.ReadUpToAsync(s, buffer.AsMemory(bufferOffset, count));
     }
 
     public async Task UploadFileAsync(string virtualPath, Stream source, CancellationToken cancellationToken = default)
     {
         var norm = VirtualPathHelper.NormalizeVirtualPath(virtualPath);
-        source.Position = 0;
-        using var content = new StreamContent(source);
+        using var watchdog = new TransferWatchdog(_stallTimeout, cancellationToken);
+        using var content = new WatchedStreamContent(source, 0, source.Length, watchdog);
         content.Headers.ContentType = new MediaTypeHeaderValue("application/octet-stream");
         using var req = new HttpRequestMessage(HttpMethod.Put, BuildTargetUri(norm))
         {
             Content = content
         };
         AttachLockTokenHeaderIfPresent(req, norm);
-        using var resp = await _http.SendAsync(req, cancellationToken);
+        using var resp = await watchdog.RunAsync(ct => _transferHttp.SendAsync(req, ct));
         resp.EnsureSuccessStatusCode();
     }
 
@@ -407,6 +413,7 @@ public sealed class WebDavStorageProvider : ICloudStorageProvider
 
     public void Dispose()
     {
+        _transferHttp.Dispose();
         _http.Dispose();
     }
 }

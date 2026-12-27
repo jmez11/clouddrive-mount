@@ -28,6 +28,9 @@ public sealed class ActiveMountSession : IDisposable
             KernelMountMgrVolumeHandle = IntPtr.Zero;
         }
 
+        // An unmount waits for running file operations, and an upload can take very long
+        FileSystem.CancelTransfers();
+
         try
         {
             Host.Unmount();
@@ -58,6 +61,9 @@ public class DriveMountManager : IDisposable
     {
         _tunnelManager = tunnelManager ?? new CloudflaredTunnelManager();
     }
+
+    /// <summary>Raised on a background thread when a closed file could not be uploaded, or arrived on a later retry.</summary>
+    public event Action<DriveConfig, UploadNotice>? UploadStatusChanged;
 
     public CloudflaredTunnelManager TunnelManager => _tunnelManager;
 
@@ -201,6 +207,7 @@ public class DriveMountManager : IDisposable
 
             // 3. Configure WinFsp FileSystemHost & UNC prefix
             var fs = new CloudDriveFileSystem(config, provider);
+            fs.UploadStatusChanged += notice => UploadStatusChanged?.Invoke(config, notice);
             var host = new FileSystemHost(fs);
             string? uncPrefix = null;
 

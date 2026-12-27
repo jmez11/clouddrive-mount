@@ -12,6 +12,9 @@ using VolumeInfo = Fsp.Interop.VolumeInfo;
 
 namespace CloudDriveMount.Core.FileSystem;
 
+/// <summary>Reports a file whose upload failed after the writing program had finished, or that arrived on a later retry.</summary>
+public sealed record UploadNotice(string VirtualPath, bool Succeeded, string Message);
+
 public sealed class CloudDriveFileSystem : FileSystemBase, IDisposable
 {
     private const ushort AllocationUnit = 4096;
@@ -53,6 +56,17 @@ public sealed class CloudDriveFileSystem : FileSystemBase, IDisposable
     private static readonly TimeSpan RevalidationInterval = TimeSpan.FromSeconds(30);
     private readonly ConcurrentDictionary<string, Task> _inFlightDirRevalidations =
         new(StringComparer.OrdinalIgnoreCase);
+
+    // New files that are still open and that the remote does not know yet
+    private readonly ConcurrentDictionary<string, OpenHandleContext> _uncommittedFiles =
+        new(StringComparer.OrdinalIgnoreCase);
+    private readonly PendingUploadStore _pendingUploads;
+    private readonly TimeSpan _uploadRetryDelay;
+    private static readonly TimeSpan MaxUploadRetryDelay = TimeSpan.FromMinutes(15);
+    // Tolerated clock difference before a remote file counts as changed by someone else
+    private static readonly TimeSpan RemoteClockTolerance = TimeSpan.FromMinutes(2);
+
+    public event Action<UploadNotice>? UploadStatusChanged;
 
     private CloudVolumeQuota _cachedQuota = CloudVolumeQuota.DefaultUnbounded;
     private DateTime _quotaFetchedUtc = DateTime.MinValue;
@@ -140,7 +154,9 @@ public sealed class CloudDriveFileSystem : FileSystemBase, IDisposable
     public CloudDriveFileSystem(
         DriveConfig config,
         ICloudStorageProvider provider,
-        long maxDiskCacheBytes = DefaultMaxDiskCacheBytes)
+        long maxDiskCacheBytes = DefaultMaxDiskCacheBytes,
+        string? pendingUploadsDirectory = null,
+        TimeSpan? uploadRetryDelay = null)
     {
         _config = config;
         _provider = provider;
@@ -160,13 +176,186 @@ public sealed class CloudDriveFileSystem : FileSystemBase, IDisposable
         Directory.CreateDirectory(_stagingDir);
         Directory.CreateDirectory(_retainedCacheDir);
 
+        _uploadRetryDelay = uploadRetryDelay ?? TimeSpan.FromSeconds(30);
+        _pendingUploads = new PendingUploadStore(
+            pendingUploadsDirectory ?? PendingUploadStore.DefaultDirectory(config.Id), _uploadRetryDelay);
+
         _provider.RemotePathInvalidated += OnRemotePathInvalidated;
+
+        if (!config.ReadOnly)
+        {
+            var token = _fsDisposeCts.Token;
+            _ = Task.Run(() => RetryPendingUploadsLoopAsync(token));
+        }
+    }
+
+    /// <summary>
+    /// Stops running uploads before an unmount. Their data is kept and uploaded after the next mount.
+    /// </summary>
+    public void CancelTransfers()
+    {
+        try { _fsDisposeCts.Cancel(); }
+        catch (ObjectDisposedException) { }
+    }
+
+    /// <summary>A file whose current content exists only on this PC, because its upload is not finished or has failed.</summary>
+    private CloudItemInfo? FindLocalOnlyItem(string virtualPath)
+    {
+        if (_uncommittedFiles.TryGetValue(virtualPath, out var ctx))
+        {
+            var written = FromFileTime(ctx.LastWriteTimeFileTime);
+            return new CloudItemInfo(
+                VirtualPathHelper.GetFileName(ctx.VirtualPath), ctx.VirtualPath, false, ctx.KnownFileSize,
+                FromFileTime(ctx.CreationTimeFileTime), written, written);
+        }
+        return _pendingUploads.Find(virtualPath)?.ToItem();
+    }
+
+    private string? FindLocalOnlyContent(string virtualPath) =>
+        _uncommittedFiles.TryGetValue(virtualPath, out var ctx)
+            ? ctx.StagingFilePath
+            : _pendingUploads.Find(virtualPath)?.DataPath;
+
+    private IReadOnlyList<CloudItemInfo> WithLocalOnlyItems(string directory, IReadOnlyList<CloudItemInfo> items)
+    {
+        var local = _uncommittedFiles.Keys
+            .Concat(_pendingUploads.Entries.Select(e => e.VirtualPath))
+            .Where(p => string.Equals(VirtualPathHelper.GetParentPath(p), directory, StringComparison.OrdinalIgnoreCase))
+            .Select(FindLocalOnlyItem)
+            .OfType<CloudItemInfo>()
+            .DistinctBy(i => i.Name, StringComparer.OrdinalIgnoreCase)
+            .ToList();
+        if (local.Count == 0)
+            return items;
+
+        var names = local.Select(i => i.Name).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        return items.Where(i => !names.Contains(i.Name)).Concat(local).ToList();
+    }
+
+    private void NotifyUpload(string virtualPath, bool succeeded, string message)
+    {
+        try { UploadStatusChanged?.Invoke(new UploadNotice(virtualPath, succeeded, message)); }
+        catch { }
+    }
+
+    /// <summary>
+    /// Uploads what a closing handle still holds. Windows cannot pass an error to the program at this point,
+    /// so a failure keeps the data for background retries and is reported to the user.
+    /// </summary>
+    private void CommitOnClose(OpenHandleContext ctx)
+    {
+        try
+        {
+            FlushContextToRemote(ctx);
+        }
+        catch (Exception ex)
+        {
+            lock (ctx)
+            {
+                if (ctx.StagingStream == null || string.IsNullOrEmpty(ctx.StagingFilePath))
+                    return;
+
+                ctx.StagingStream.Dispose();
+                ctx.StagingStream = null;
+                ctx.IsMaterialized = false;
+
+                var previous = _pendingUploads.Take(ctx.VirtualPath);
+                _pendingUploads.Add(
+                    ctx.VirtualPath,
+                    ctx.StagingFilePath,
+                    FromFileTime(ctx.CreationTimeFileTime),
+                    FromFileTime(ctx.LastWriteTimeFileTime),
+                    _uploadRetryDelay);
+                PendingUploadStore.DeleteFiles(previous);
+
+                // The store owns the file now
+                ctx.StagingFilePath = null;
+                ctx.IsDirty = false;
+                _uncommittedFiles.TryRemove(new KeyValuePair<string, OpenHandleContext>(ctx.VirtualPath, ctx));
+                InvalidatePathAndParent(ctx.VirtualPath);
+            }
+            NotifyUpload(ctx.VirtualPath, succeeded: false, ex.Message);
+        }
+    }
+
+    private async Task RetryPendingUploadsLoopAsync(CancellationToken cancellationToken)
+    {
+        var pollInterval = _uploadRetryDelay < TimeSpan.FromSeconds(5) ? _uploadRetryDelay : TimeSpan.FromSeconds(5);
+        try
+        {
+            while (true)
+            {
+                await Task.Delay(pollInterval, cancellationToken).ConfigureAwait(false);
+                foreach (var entry in _pendingUploads.Entries.Where(e => e.NextAttemptUtc <= DateTime.UtcNow))
+                    await RetryPendingUploadAsync(entry, cancellationToken).ConfigureAwait(false);
+            }
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+        }
+    }
+
+    private async Task RetryPendingUploadAsync(PendingUpload entry, CancellationToken cancellationToken)
+    {
+        await entry.Gate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            if (!ReferenceEquals(_pendingUploads.Find(entry.VirtualPath), entry))
+                return;
+
+            using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, entry.Cancellation.Token);
+            var target = entry.VirtualPath;
+            var remote = await _provider.GetItemAsync(target, linked.Token).ConfigureAwait(false);
+            if (remote != null && remote.LastWriteTimeUtc > entry.FailedUtc + RemoteClockTolerance)
+            {
+                // Someone changed the file after our attempt: keep both versions
+                target = await FindFreeCopyPathAsync(target, linked.Token).ConfigureAwait(false);
+            }
+
+            await using (var data = new FileStream(entry.DataPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+                await _provider.UploadFileAsync(target, data, linked.Token).ConfigureAwait(false);
+
+            if (_pendingUploads.TryRemove(entry))
+                PendingUploadStore.DeleteFiles(entry);
+            InvalidatePathAndParent(entry.VirtualPath);
+            InvalidatePathAndParent(target);
+            NotifyUpload(target, succeeded: true, target == entry.VirtualPath
+                ? "The upload finished on a later attempt."
+                : "The original had changed in the meantime, so your version was saved as a separate copy.");
+        }
+        catch (Exception) when (!cancellationToken.IsCancellationRequested)
+        {
+            entry.Attempts++;
+            var delay = Math.Min(_uploadRetryDelay.TotalSeconds * Math.Pow(2, Math.Min(entry.Attempts, 16)), MaxUploadRetryDelay.TotalSeconds);
+            entry.NextAttemptUtc = DateTime.UtcNow.AddSeconds(delay);
+        }
+        finally
+        {
+            entry.Gate.Release();
+        }
+    }
+
+    private async Task<string> FindFreeCopyPathAsync(string virtualPath, CancellationToken cancellationToken)
+    {
+        var parent = VirtualPathHelper.GetParentPath(virtualPath);
+        var name = VirtualPathHelper.GetFileName(virtualPath);
+        for (int i = 1; ; i++)
+        {
+            var suffix = i == 1 ? " (local copy)" : $" (local copy {i})";
+            var candidate = VirtualPathHelper.NormalizeVirtualPath(
+                $"{parent}/{Path.GetFileNameWithoutExtension(name)}{suffix}{Path.GetExtension(name)}");
+            if (await _provider.GetItemAsync(candidate, cancellationToken).ConfigureAwait(false) == null)
+                return candidate;
+        }
     }
 
     private void OnRemotePathInvalidated(string path)
     {
         InvalidatePathAndParent(path);
     }
+
+    private static DateTime FromFileTime(ulong fileTime) =>
+        fileTime <= (ulong)DateTime.MaxValue.ToFileTimeUtc() ? DateTime.FromFileTimeUtc((long)fileTime) : DateTime.UtcNow;
 
     private static string ToVirtualPath(string winFspFileName)
     {
@@ -209,6 +398,20 @@ public sealed class CloudDriveFileSystem : FileSystemBase, IDisposable
         {
             ctx.StagingFilePath = tempPath;
             ctx.StagingStream = new FileStream(tempPath, FileMode.Create, FileAccess.ReadWrite, FileShare.ReadWrite);
+            ctx.IsMaterialized = true;
+            return;
+        }
+
+        // The newest content may exist only on this PC
+        var localContent = FindLocalOnlyContent(ctx.VirtualPath);
+        if (localContent != null)
+        {
+            using (var source = new FileStream(localContent, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+            using (var copy = new FileStream(tempPath, FileMode.Create, FileAccess.Write))
+                source.CopyTo(copy);
+            ctx.StagingFilePath = tempPath;
+            ctx.StagingStream = new FileStream(tempPath, FileMode.Open, FileAccess.ReadWrite, FileShare.ReadWrite);
+            ctx.KnownFileSize = (ulong)ctx.StagingStream.Length;
             ctx.IsMaterialized = true;
             return;
         }
@@ -405,6 +608,9 @@ public sealed class CloudDriveFileSystem : FileSystemBase, IDisposable
             return new CloudItemInfo("", "/", true, 0, now, now, now);
         }
 
+        if (FindLocalOnlyItem(norm) is { } localOnly)
+            return localOnly;
+
         var nowUtc = DateTime.UtcNow;
 
         if (_itemCache.TryGetValue(norm, out var cached))
@@ -452,7 +658,7 @@ public sealed class CloudDriveFileSystem : FileSystemBase, IDisposable
             }
 
             // Immediately return cached items with 0ms delay to keep Explorer lightning fast
-            return cached.Items;
+            return WithLocalOnlyItems(norm, cached.Items);
         }
 
         try
@@ -465,12 +671,12 @@ public sealed class CloudDriveFileSystem : FileSystemBase, IDisposable
             {
                 _itemCache[item.FullPath] = (now, item);
             }
-            return items;
+            return WithLocalOnlyItems(norm, items);
         }
         catch (Exception)
         {
             if (_dirCache.TryGetValue(norm, out var stale))
-                return stale.Items;
+                return WithLocalOnlyItems(norm, stale.Items);
             throw;
         }
     }
@@ -929,14 +1135,18 @@ public sealed class CloudDriveFileSystem : FileSystemBase, IDisposable
         {
             var tempPath = Path.Combine(_stagingDir, Guid.NewGuid().ToString("N") + ".tmp");
             var stream = new FileStream(tempPath, FileMode.Create, FileAccess.ReadWrite, FileShare.ReadWrite);
-            // Upload initial empty placeholder and cache item so immediate GetSecurityByName succeeds
-            _provider.UploadFileAsync(vpath, stream).GetAwaiter().GetResult();
+            // Where the remote shows a file only once its upload is complete, create it together with its content.
+            // Elsewhere an empty placeholder reports missing permissions right away.
+            bool createWithContent = _provider.UploadsAppearOnlyWhenComplete;
+            if (!createWithContent)
+                _provider.UploadFileAsync(vpath, stream).GetAwaiter().GetResult();
             if (SecurityDescriptor != null && SecurityDescriptor.Length > 0)
                 _customAclCache[vpath] = SecurityDescriptor;
             InvalidatePathAndParent(vpath);
             var newFileItem = new CloudItemInfo(VirtualPathHelper.GetFileName(vpath), vpath, false, 0, nowUtc, nowUtc, nowUtc);
             _itemCache[vpath] = (nowUtc, newFileItem);
-            StoreInRetainedDiskCache(vpath, tempPath, 0, nowFt);
+            if (!createWithContent)
+                StoreInRetainedDiskCache(vpath, tempPath, 0, nowFt);
 
             var ctx = new OpenHandleContext
             {
@@ -946,12 +1156,15 @@ public sealed class CloudDriveFileSystem : FileSystemBase, IDisposable
                 StagingStream = stream,
                 IsMaterialized = true,
                 KnownFileSize = 0,
-                IsDirty = false,
+                IsDirty = createWithContent,
                 CreationTimeFileTime = nowFt,
                 LastAccessTimeFileTime = nowFt,
                 LastWriteTimeFileTime = nowFt,
                 FileAttributes = FileAttributes != 0 ? FileAttributes : (uint)System.IO.FileAttributes.Archive
             };
+
+            if (createWithContent)
+                _uncommittedFiles[vpath] = ctx;
 
             if (_config.FileLock)
             {
@@ -1121,6 +1334,26 @@ public sealed class CloudDriveFileSystem : FileSystemBase, IDisposable
             }
         }
 
+        // Content that exists only on this PC (still being written by another handle, or waiting for a retry)
+        if (FindLocalOnlyContent(ctx.VirtualPath) is { } localContent)
+        {
+            try
+            {
+                using var fs = new FileStream(localContent, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+                fs.Seek((long)Offset, SeekOrigin.Begin);
+                var temp = new byte[toRead];
+                var read = fs.Read(temp, 0, toRead);
+                if (read > 0)
+                    Marshal.Copy(temp, 0, Buffer, read);
+                PBytesTransferred = (uint)read;
+                return STATUS_SUCCESS;
+            }
+            catch (IOException)
+            {
+                // The upload finished in the meantime: read the remote file
+            }
+        }
+
         // Case 2: Present in full retained disk cache
         if (_retainedCache.TryGetValue(ctx.VirtualPath, out var cacheEntry) &&
             cacheEntry.FileSize == ctx.KnownFileSize &&
@@ -1244,7 +1477,21 @@ public sealed class CloudDriveFileSystem : FileSystemBase, IDisposable
             {
                 ctx.StagingStream.Flush(true);
                 ctx.StagingStream.Position = 0;
-                _provider.UploadFileAsync(ctx.VirtualPath, ctx.StagingStream).GetAwaiter().GetResult();
+
+                // This newer content replaces an earlier failed upload of the same file
+                var superseded = _pendingUploads.Take(ctx.VirtualPath);
+                try
+                {
+                    _provider.UploadFileAsync(ctx.VirtualPath, ctx.StagingStream, _fsDisposeCts.Token).GetAwaiter().GetResult();
+                }
+                catch
+                {
+                    if (superseded != null)
+                        _pendingUploads.Move(superseded, ctx.VirtualPath, _uploadRetryDelay);
+                    throw;
+                }
+                PendingUploadStore.DeleteFiles(superseded);
+                _uncommittedFiles.TryRemove(new KeyValuePair<string, OpenHandleContext>(ctx.VirtualPath, ctx));
                 ctx.IsDirty = false;
                 ctx.KnownFileSize = (ulong)ctx.StagingStream.Length;
 
@@ -1258,7 +1505,7 @@ public sealed class CloudDriveFileSystem : FileSystemBase, IDisposable
                     ctx.VirtualPath,
                     false,
                     ctx.KnownFileSize,
-                    DateTime.FromFileTimeUtc((long)ctx.CreationTimeFileTime),
+                    FromFileTime(ctx.CreationTimeFileTime),
                     now,
                     now));
 
@@ -1364,6 +1611,9 @@ public sealed class CloudDriveFileSystem : FileSystemBase, IDisposable
         {
             ctx.DeleteOnCleanup = true;
             ctx.IsDirty = false;
+            PendingUploadStore.DeleteFiles(_pendingUploads.Take(ctx.VirtualPath));
+            if (_uncommittedFiles.TryRemove(ctx.VirtualPath, out var writer))
+                writer.DeleteOnCleanup = true;
             try
             {
                 if (ctx.IsDirectory)
@@ -1378,11 +1628,7 @@ public sealed class CloudDriveFileSystem : FileSystemBase, IDisposable
         }
         else if (ctx.IsDirty)
         {
-            try
-            {
-                FlushContextToRemote(ctx);
-            }
-            catch { }
+            CommitOnClose(ctx);
         }
     }
 
@@ -1391,6 +1637,9 @@ public sealed class CloudDriveFileSystem : FileSystemBase, IDisposable
         object FileDesc0)
     {
         var ctx = (OpenHandleContext)FileDesc0;
+        // Cleanup is not called for every handle, for example when a new file was never written to
+        if (ctx.IsDirty && !ctx.DeleteOnCleanup)
+            CommitOnClose(ctx);
         if (!string.IsNullOrEmpty(ctx.RemoteLockToken))
         {
             try
@@ -1431,8 +1680,10 @@ public sealed class CloudDriveFileSystem : FileSystemBase, IDisposable
         {
             if (ctx.IsDirty)
                 FlushContextToRemote(ctx);
+            if (_uncommittedFiles.TryGetValue(oldVPath, out var writer))
+                FlushContextToRemote(writer);
 
-            _provider.RenameAsync(oldVPath, newVPath, ReplaceIfExists).GetAwaiter().GetResult();
+            RenameRemoteAndPending(oldVPath, newVPath, ReplaceIfExists);
         }
         catch (UnauthorizedAccessException)
         {
@@ -1461,6 +1712,36 @@ public sealed class CloudDriveFileSystem : FileSystemBase, IDisposable
         RemoveFromRetainedDiskCache(oldVPath);
         RemoveFromRetainedDiskCache(newVPath);
         return STATUS_SUCCESS;
+    }
+
+    private void RenameRemoteAndPending(string oldVPath, string newVPath, bool overwrite)
+    {
+        // Pause retries, so that none of them recreates the old name during the rename
+        var prefix = oldVPath + "/";
+        var moved = _pendingUploads.Entries
+            .Where(e => string.Equals(e.VirtualPath, oldVPath, StringComparison.OrdinalIgnoreCase) ||
+                        e.VirtualPath.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+            .Select(e => _pendingUploads.Take(e.VirtualPath))
+            .OfType<PendingUpload>()
+            .ToList();
+        try
+        {
+            // A file that never reached the remote only changes its name here
+            bool onlyLocal = moved.Any(e => string.Equals(e.VirtualPath, oldVPath, StringComparison.OrdinalIgnoreCase)) &&
+                             _provider.GetItemAsync(oldVPath).GetAwaiter().GetResult() == null;
+            if (!onlyLocal)
+                _provider.RenameAsync(oldVPath, newVPath, overwrite).GetAwaiter().GetResult();
+        }
+        catch
+        {
+            foreach (var entry in moved)
+                _pendingUploads.Move(entry, entry.VirtualPath, _uploadRetryDelay);
+            throw;
+        }
+
+        PendingUploadStore.DeleteFiles(_pendingUploads.Take(newVPath));
+        foreach (var entry in moved)
+            _pendingUploads.Move(entry, newVPath + entry.VirtualPath[oldVPath.Length..], _uploadRetryDelay);
     }
 
     public override int GetSecurity(
@@ -1592,7 +1873,9 @@ public sealed class CloudDriveFileSystem : FileSystemBase, IDisposable
 
         try
         {
-            if (Directory.Exists(_cacheDir))
+            // Failed uploads normally live elsewhere, but stay in the cache folder if they could not be moved
+            bool holdsPendingData = _pendingUploads.Entries.Any(e => e.DataPath.StartsWith(_cacheDir, StringComparison.OrdinalIgnoreCase));
+            if (Directory.Exists(_cacheDir) && !holdsPendingData)
                 Directory.Delete(_cacheDir, recursive: true);
         }
         catch { }

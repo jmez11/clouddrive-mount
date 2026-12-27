@@ -10,8 +10,22 @@ using CloudDriveMount.Core.Services;
 
 namespace CloudDriveMount.Core.Providers;
 
+/// <summary>Transfer tuning. The defaults follow Google's resumable upload and backoff guidance.</summary>
+public sealed record GoogleDriveTransferOptions
+{
+    /// <summary>Must be a multiple of 256 KiB. Chunks are streamed from disk, so size does not cost memory.</summary>
+    public int UploadChunkBytes { get; init; } = 32 * 1024 * 1024;
+    public TimeSpan? StallTimeout { get; init; }
+    public TimeSpan InitialBackoff { get; init; } = TimeSpan.FromSeconds(1);
+    public TimeSpan MaxBackoff { get; init; } = TimeSpan.FromSeconds(32);
+    /// <summary>Consecutive failures without a single newly confirmed byte before a transfer is given up.</summary>
+    public int MaxFailuresWithoutProgress { get; init; } = 8;
+}
+
 public sealed class GoogleDriveStorageProvider : ICloudStorageProvider
 {
+    private const int MaxUploadSessionRestarts = 3;
+    private const int MaxRangeReadFailures = 4;
     private const string FolderMimeType = "application/vnd.google-apps.folder";
     private const string ShortcutMimeType = "application/vnd.google-apps.shortcut";
     private const string GoogleAppsPrefix = "application/vnd.google-apps.";
@@ -26,6 +40,10 @@ public sealed class GoogleDriveStorageProvider : ICloudStorageProvider
 
     private readonly DriveConfig _config;
     private readonly HttpClient _http;
+    // Same connection pool, but without a limit on total duration: transfers use a no-progress timeout instead.
+    private readonly HttpClient _transferHttp;
+    private readonly GoogleDriveTransferOptions _transfer;
+    private readonly TimeSpan _stallTimeout;
     private readonly ConcurrentDictionary<string, string> _pathToIdCache = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, byte[]> _webShortcutContentCache = new(StringComparer.OrdinalIgnoreCase);
     private readonly CancellationTokenSource _providerCts = new();
@@ -34,18 +52,55 @@ public sealed class GoogleDriveStorageProvider : ICloudStorageProvider
     private string? _changesPageToken;
     private Task? _changesPollingTask;
 
-    public GoogleDriveStorageProvider(DriveConfig config, HttpMessageHandler? customHandler = null)
+    public GoogleDriveStorageProvider(DriveConfig config, HttpMessageHandler? customHandler = null, GoogleDriveTransferOptions? transferOptions = null)
     {
         _config = config;
-        _http = customHandler != null ? new HttpClient(customHandler) : new HttpClient();
+        _transfer = transferOptions ?? new GoogleDriveTransferOptions();
+        _stallTimeout = _transfer.StallTimeout ?? TransferWatchdog.StallTimeoutFor(config.TimeoutSeconds);
+        var handler = customHandler ?? new SocketsHttpHandler();
+        _http = new HttpClient(handler);
+        _transferHttp = new HttpClient(handler, disposeHandler: false) { Timeout = Timeout.InfiniteTimeSpan };
         _http.Timeout = TimeSpan.FromSeconds(Math.Clamp(config.TimeoutSeconds, 15, 600));
         _accessToken = CredentialProtector.Unprotect(config.EncryptedGoogleAccessToken);
     }
 
+    public bool UploadsAppearOnlyWhenComplete => true;
+
+    /// <summary>408, 429, 5xx, and the 403 variants that Google uses for rate limiting.</summary>
+    private static async Task<bool> IsRetryableStatusAsync(HttpResponseMessage resp, CancellationToken cancellationToken)
+    {
+        int code = (int)resp.StatusCode;
+        if (code is 408 or 429 or 500 or 502 or 503 or 504)
+            return true;
+        if (resp.StatusCode != HttpStatusCode.Forbidden)
+            return false;
+        await resp.Content.LoadIntoBufferAsync().WaitAsync(cancellationToken);
+        var body = await resp.Content.ReadAsStringAsync(cancellationToken);
+        return body.Contains("rateLimitExceeded", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static bool IsTransientNetworkError(Exception ex) =>
+        ex is HttpRequestException { StatusCode: null } or IOException or TimeoutException or OperationCanceledException;
+
+    private Task BackoffAsync(int failures, TimeSpan? retryAfter, CancellationToken cancellationToken)
+    {
+        // min(2^n + random ms, maximum_backoff), as documented for the Drive API
+        double baseMs = _transfer.InitialBackoff.TotalMilliseconds;
+        double delayMs = Math.Min(baseMs * Math.Pow(2, failures - 1) + Random.Shared.NextDouble() * baseMs, _transfer.MaxBackoff.TotalMilliseconds);
+        if (retryAfter is { } ra)
+            delayMs = Math.Max(delayMs, Math.Min(ra.TotalMilliseconds, 60_000));
+        return Task.Delay(TimeSpan.FromMilliseconds(delayMs), cancellationToken);
+    }
+
+    private void DiscardAccessToken()
+    {
+        _tokenExpiryUtc = DateTime.MinValue;
+        _accessToken = string.Empty;
+    }
+
     private async Task<HttpResponseMessage> SendWithRetryAsync(
         Func<HttpRequestMessage> requestFactory,
-        CancellationToken cancellationToken,
-        HttpCompletionOption completionOption = HttpCompletionOption.ResponseContentRead)
+        CancellationToken cancellationToken)
     {
         const int maxRetries = 4;
         int delayMs = 500;
@@ -55,22 +110,17 @@ public sealed class GoogleDriveStorageProvider : ICloudStorageProvider
         {
             await EnsureAuthenticatedAsync(cancellationToken);
             using var request = requestFactory();
-            var resp = await _http.SendAsync(request, completionOption, cancellationToken);
+            var resp = await _http.SendAsync(request, cancellationToken);
 
             if (resp.StatusCode == HttpStatusCode.Unauthorized && !refreshedAfter401)
             {
                 refreshedAfter401 = true;
-                _tokenExpiryUtc = DateTime.MinValue;
-                _accessToken = string.Empty;
+                DiscardAccessToken();
                 resp.Dispose();
                 continue;
             }
 
-            if (attempt >= maxRetries ||
-                ((int)resp.StatusCode != 429 && // Too Many Requests
-                 resp.StatusCode != HttpStatusCode.ServiceUnavailable &&
-                 resp.StatusCode != HttpStatusCode.GatewayTimeout &&
-                 resp.StatusCode != HttpStatusCode.InternalServerError))
+            if (attempt >= maxRetries || !await IsRetryableStatusAsync(resp, cancellationToken))
             {
                 return resp;
             }
@@ -535,9 +585,105 @@ public sealed class GoogleDriveStorageProvider : ICloudStorageProvider
             throw new FileNotFoundException($"Google Drive file ID not found for: {norm}");
 
         var url = $"{FilesEndpoint}/{Uri.EscapeDataString(fileId)}?alt=media&supportsAllDrives=true&acknowledgeAbuse=true";
-        using var resp = await SendWithRetryAsync(() => new HttpRequestMessage(HttpMethod.Get, url), cancellationToken, HttpCompletionOption.ResponseHeadersRead);
-        resp.EnsureSuccessStatusCode();
-        await resp.Content.CopyToAsync(destination, cancellationToken);
+        await DownloadWithResumeAsync(url, 0, null, destination.WriteAsync, _transfer.MaxFailuresWithoutProgress, cancellationToken);
+    }
+
+    /// <summary>
+    /// Downloads a file or a byte range. A stalled or dropped connection continues at the first missing byte.
+    /// Returns the number of bytes delivered.
+    /// </summary>
+    private async Task<long> DownloadWithResumeAsync(
+        string url,
+        long start,
+        long? count,
+        Func<ReadOnlyMemory<byte>, CancellationToken, ValueTask> sink,
+        int maxFailures,
+        CancellationToken cancellationToken)
+    {
+        long received = 0;
+        long? expected = null;
+        int failures = 0;
+        bool sinkFailed = false;
+
+        while (count == null || received < count)
+        {
+            TimeSpan? retryAfter = null;
+            Exception error;
+            try
+            {
+                await EnsureAuthenticatedAsync(cancellationToken);
+                using var watchdog = new TransferWatchdog(_stallTimeout, cancellationToken);
+                long from = start + received;
+                using var req = new HttpRequestMessage(HttpMethod.Get, url);
+                req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", _accessToken);
+                if (count != null || from > 0)
+                    req.Headers.Range = new RangeHeaderValue(from, count != null ? start + count - 1 : null);
+
+                using var resp = await watchdog.RunAsync(ct => _transferHttp.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, ct));
+
+                if (resp.StatusCode == HttpStatusCode.RequestedRangeNotSatisfiable && received >= (expected ?? 0))
+                    return received;
+
+                if (resp.StatusCode == HttpStatusCode.Unauthorized && failures == 0)
+                {
+                    DiscardAccessToken();
+                    error = new HttpRequestException("Google Drive rejected the access token.", null, resp.StatusCode);
+                }
+                else if (await watchdog.RunAsync(ct => IsRetryableStatusAsync(resp, ct)))
+                {
+                    retryAfter = resp.Headers.RetryAfter?.Delta;
+                    error = new HttpRequestException($"Google Drive answered HTTP {(int)resp.StatusCode}.", null, resp.StatusCode);
+                }
+                else
+                {
+                    resp.EnsureSuccessStatusCode();
+
+                    // A server that ignores the Range header sends the file from its first byte
+                    long skip = resp.StatusCode == HttpStatusCode.PartialContent ? 0 : from;
+                    if (resp.Content.Headers.ContentLength is { } bodyLength)
+                        expected ??= received + Math.Max(0, bodyLength - skip);
+
+                    await watchdog.RunAsync(async ct =>
+                    {
+                        using var body = await resp.Content.ReadAsStreamAsync(ct);
+                        var buffer = new byte[128 * 1024];
+                        int read;
+                        while ((count == null || received < count) && (read = await body.ReadAsync(buffer, ct)) > 0)
+                        {
+                            watchdog.Touch();
+                            int dropped = (int)Math.Min(skip, read);
+                            skip -= dropped;
+                            int usable = read - dropped;
+                            if (count != null)
+                                usable = (int)Math.Min(usable, count.Value - received);
+                            if (usable == 0)
+                                continue;
+
+                            sinkFailed = true;
+                            await sink(buffer.AsMemory(dropped, usable), cancellationToken);
+                            sinkFailed = false;
+                            received += usable;
+                            failures = 0;
+                        }
+                        return true;
+                    });
+
+                    if (expected == null || received >= expected)
+                        return received;
+                    error = new IOException($"The download ended early after {received} of {expected} bytes.");
+                }
+            }
+            catch (Exception ex) when (!sinkFailed && !cancellationToken.IsCancellationRequested && IsTransientNetworkError(ex))
+            {
+                error = ex;
+            }
+
+            if (++failures >= maxFailures)
+                throw new IOException($"Google Drive download failed: {error.Message}", error);
+            await BackoffAsync(failures, retryAfter, cancellationToken);
+        }
+
+        return received;
     }
 
     public async Task<int> ReadFileRangeAsync(
@@ -583,29 +729,14 @@ public sealed class GoogleDriveStorageProvider : ICloudStorageProvider
             throw new FileNotFoundException($"Google Drive file ID not found for: {norm}");
 
         var url = $"{FilesEndpoint}/{Uri.EscapeDataString(fileId)}?alt=media&supportsAllDrives=true&acknowledgeAbuse=true";
-        long endOffset = fileOffset + count - 1;
-
-        using var resp = await SendWithRetryAsync(() =>
+        int filled = 0;
+        await DownloadWithResumeAsync(url, fileOffset, count, (data, _) =>
         {
-            var req = new HttpRequestMessage(HttpMethod.Get, url);
-            req.Headers.Range = new RangeHeaderValue(fileOffset, endOffset);
-            return req;
-        }, cancellationToken, HttpCompletionOption.ResponseHeadersRead);
-
-        if (resp.StatusCode == HttpStatusCode.RequestedRangeNotSatisfiable)
-            return 0;
-
-        resp.EnsureSuccessStatusCode();
-
-        using var contentStream = await resp.Content.ReadAsStreamAsync(cancellationToken);
-        int totalRead = 0;
-        while (totalRead < count)
-        {
-            int read = await contentStream.ReadAsync(buffer.AsMemory(bufferOffset + totalRead, count - totalRead), cancellationToken);
-            if (read == 0) break;
-            totalRead += read;
-        }
-        return totalRead;
+            data.CopyTo(buffer.AsMemory(bufferOffset + filled, count - filled));
+            filled += data.Length;
+            return ValueTask.CompletedTask;
+        }, MaxRangeReadFailures, cancellationToken);
+        return filled;
     }
 
     public async Task UploadFileAsync(string virtualPath, Stream source, CancellationToken cancellationToken = default)
@@ -613,53 +744,201 @@ public sealed class GoogleDriveStorageProvider : ICloudStorageProvider
         await EnsureAuthenticatedAsync(cancellationToken);
         var norm = VirtualPathHelper.NormalizeVirtualPath(virtualPath);
         var existing = await GetItemAsync(norm, cancellationToken);
-        source.Position = 0;
 
         if (existing?.NativeId != null)
         {
-            using var content = new StreamContent(source);
-            content.Headers.ContentType = new MediaTypeHeaderValue("application/octet-stream");
-            using var req = new HttpRequestMessage(HttpMethod.Patch, $"{UploadEndpoint}/{Uri.EscapeDataString(existing.NativeId)}?uploadType=media")
-            {
-                Content = content
-            };
-            using var resp = await _http.SendAsync(req, cancellationToken);
-            resp.EnsureSuccessStatusCode();
-        }
-        else
-        {
-            var parentPath = VirtualPathHelper.GetParentPath(norm);
-            var parentId = await ResolveFolderIdAsync(parentPath, cancellationToken) ?? RootFolderId;
-            var fileName = VirtualPathHelper.GetFileName(norm);
-
-            var metaObj = new
-            {
-                name = fileName,
-                parents = new[] { parentId }
-            };
-            var metaJson = JsonSerializer.Serialize(metaObj);
-            using var createResp = await _http.PostAsync(
-                $"{FilesEndpoint}?fields=id",
-                new StringContent(metaJson, Encoding.UTF8, "application/json"),
+            // Google keeps serving the previous content until the whole upload has arrived.
+            await UploadResumableAsync(
+                HttpMethod.Patch,
+                $"{UploadEndpoint}/{Uri.EscapeDataString(existing.NativeId)}?uploadType=resumable&supportsAllDrives=true&fields=id,size",
+                "{}",
+                source,
                 cancellationToken);
-            createResp.EnsureSuccessStatusCode();
+            return;
+        }
 
-            using var createDoc = JsonDocument.Parse(await createResp.Content.ReadAsStringAsync(cancellationToken));
-            var fileId = createDoc.RootElement.GetProperty("id").GetString()!;
+        var parentPath = VirtualPathHelper.GetParentPath(norm);
+        var parentId = await ResolveFolderIdAsync(parentPath, cancellationToken)
+            ?? throw new DirectoryNotFoundException($"Google Drive folder not found: {parentPath}");
+        var metaJson = JsonSerializer.Serialize(new
+        {
+            name = VirtualPathHelper.GetFileName(norm),
+            parents = new[] { parentId }
+        });
+
+        // The file is created by the completed upload, so a failure never leaves a 0-byte file behind.
+        var fileId = await UploadResumableAsync(
+            HttpMethod.Post,
+            $"{UploadEndpoint}?uploadType=resumable&supportsAllDrives=true&fields=id,size",
+            metaJson,
+            source,
+            cancellationToken);
+        if (!string.IsNullOrEmpty(fileId))
             _pathToIdCache[norm] = fileId;
+    }
 
-            if (source.Length > 0)
+    private async Task<string?> UploadResumableAsync(
+        HttpMethod method, string url, string metadataJson, Stream source, CancellationToken cancellationToken)
+    {
+        for (int restart = 0; ; restart++)
+        {
+            var session = await StartUploadSessionAsync(method, url, metadataJson, source.Length, cancellationToken);
+            var (completed, fileId, rejection) = await SendToUploadSessionAsync(session, source, cancellationToken);
+            if (completed)
+                return fileId;
+            if (restart >= MaxUploadSessionRestarts)
+                throw new IOException($"Google Drive rejected the upload: {rejection}");
+            await BackoffAsync(restart + 1, null, cancellationToken);
+        }
+    }
+
+    private async Task<Uri> StartUploadSessionAsync(
+        HttpMethod method, string url, string metadataJson, long length, CancellationToken cancellationToken)
+    {
+        for (int failures = 1; ; failures++)
+        {
+            try
             {
-                using var mediaContent = new StreamContent(source);
-                mediaContent.Headers.ContentType = new MediaTypeHeaderValue("application/octet-stream");
-                using var patchReq = new HttpRequestMessage(HttpMethod.Patch, $"{UploadEndpoint}/{Uri.EscapeDataString(fileId)}?uploadType=media")
+                using var resp = await SendWithRetryAsync(() =>
                 {
-                    Content = mediaContent
-                };
-                using var patchResp = await _http.SendAsync(patchReq, cancellationToken);
-                patchResp.EnsureSuccessStatusCode();
+                    var req = new HttpRequestMessage(method, url)
+                    {
+                        Content = new StringContent(metadataJson, Encoding.UTF8, "application/json")
+                    };
+                    req.Headers.TryAddWithoutValidation("X-Upload-Content-Type", "application/octet-stream");
+                    req.Headers.TryAddWithoutValidation("X-Upload-Content-Length", length.ToString());
+                    return req;
+                }, cancellationToken);
+                resp.EnsureSuccessStatusCode();
+                return resp.Headers.Location
+                    ?? throw new InvalidOperationException("Google Drive did not return an upload session.");
+            }
+            catch (Exception ex) when (failures < _transfer.MaxFailuresWithoutProgress &&
+                                       !cancellationToken.IsCancellationRequested && IsTransientNetworkError(ex))
+            {
+                await BackoffAsync(failures, null, cancellationToken);
             }
         }
+    }
+
+    /// <summary>
+    /// Sends the file in chunks. After any interruption it asks Google which bytes were stored and continues there.
+    /// Completed is false when the session is no longer valid and the upload has to start over.
+    /// </summary>
+    private async Task<(bool Completed, string? FileId, string? Rejection)> SendToUploadSessionAsync(
+        Uri session, Stream source, CancellationToken cancellationToken)
+    {
+        long length = source.Length;
+        long offset = 0;
+        int failures = 0;
+        bool askForStatus = false;
+
+        while (true)
+        {
+            TimeSpan? retryAfter = null;
+            Exception error;
+            try
+            {
+                await EnsureAuthenticatedAsync(cancellationToken);
+                using var watchdog = new TransferWatchdog(_stallTimeout, cancellationToken);
+                using var req = new HttpRequestMessage(HttpMethod.Put, session);
+                req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", _accessToken);
+
+                long count = Math.Min(_transfer.UploadChunkBytes, length - offset);
+                if (askForStatus)
+                {
+                    req.Content = new ByteArrayContent(Array.Empty<byte>());
+                    req.Content.Headers.ContentRange = new ContentRangeHeaderValue(length);
+                }
+                else
+                {
+                    req.Content = new WatchedStreamContent(source, offset, count, watchdog);
+                    if (length > 0)
+                        req.Content.Headers.ContentRange = new ContentRangeHeaderValue(offset, offset + count - 1, length);
+                }
+
+                using var resp = await watchdog.RunAsync(ct => _transferHttp.SendAsync(req, ct));
+
+                if (resp.StatusCode is HttpStatusCode.OK or HttpStatusCode.Created)
+                {
+                    var fileId = ReadUploadedFileId(await resp.Content.ReadAsStringAsync(cancellationToken), length);
+                    if (!string.IsNullOrEmpty(fileId))
+                        return (true, fileId, null);
+
+                    // Without the file's details this is not Google's confirmation, for example a proxy page
+                    askForStatus = true;
+                    error = new IOException("Google Drive did not confirm the finished upload.");
+                }
+                else if ((int)resp.StatusCode == 308)
+                {
+                    // No Range header means that nothing has been stored yet
+                    long confirmed = ParseConfirmedOffset(resp);
+                    if (confirmed > length)
+                        return (false, null, "the confirmed size is larger than the file");
+
+                    bool advanced = confirmed > offset;
+                    bool answeredStatus = askForStatus && confirmed == offset;
+                    offset = confirmed;
+                    askForStatus = offset >= length;
+                    if (advanced)
+                        failures = 0;
+                    if (!askForStatus && (advanced || answeredStatus))
+                        continue;
+                    error = new IOException("Google Drive did not confirm any new data.");
+                }
+                else if (resp.StatusCode == HttpStatusCode.Unauthorized)
+                {
+                    DiscardAccessToken();
+                    askForStatus = true;
+                    error = new IOException("Google Drive rejected the access token.");
+                }
+                else if (await IsRetryableStatusAsync(resp, cancellationToken))
+                {
+                    retryAfter = resp.Headers.RetryAfter?.Delta;
+                    askForStatus = true;
+                    error = new IOException($"Google Drive answered HTTP {(int)resp.StatusCode}.");
+                }
+                else
+                {
+                    // Any other status ends the session; Google asks clients to request a new one
+                    return (false, null, $"HTTP {(int)resp.StatusCode}");
+                }
+            }
+            catch (Exception ex) when (!cancellationToken.IsCancellationRequested && IsTransientNetworkError(ex))
+            {
+                askForStatus = true;
+                error = ex;
+            }
+
+            if (++failures >= _transfer.MaxFailuresWithoutProgress)
+                throw new IOException($"Google Drive upload stopped at {offset} of {length} bytes: {error.Message}", error);
+            await BackoffAsync(failures, retryAfter, cancellationToken);
+        }
+    }
+
+    private static long ParseConfirmedOffset(HttpResponseMessage resp)
+    {
+        if (!resp.Headers.TryGetValues("Range", out var values))
+            return 0;
+        var range = values.FirstOrDefault() ?? string.Empty;
+        return long.TryParse(range[(range.LastIndexOf('-') + 1)..], out var last) ? last + 1 : 0;
+    }
+
+    private static string? ReadUploadedFileId(string json, long expectedLength)
+    {
+        JsonDocument doc;
+        try { doc = JsonDocument.Parse(json); }
+        catch (JsonException) { return null; }
+        using var _ = doc;
+        if (doc.RootElement.ValueKind != JsonValueKind.Object)
+            return null;
+        if (doc.RootElement.TryGetProperty("size", out var sizeElem) &&
+            long.TryParse(sizeElem.GetString(), out var storedLength) &&
+            storedLength != expectedLength)
+        {
+            throw new InvalidDataException($"Google Drive stored {storedLength} of {expectedLength} bytes.");
+        }
+        return doc.RootElement.TryGetProperty("id", out var idElem) ? idElem.GetString() : null;
     }
 
     public async Task CreateDirectoryAsync(string virtualDirectoryPath, CancellationToken cancellationToken = default)
@@ -897,6 +1176,7 @@ public sealed class GoogleDriveStorageProvider : ICloudStorageProvider
             _providerCts.Dispose();
         }
         catch { }
+        _transferHttp.Dispose();
         _http.Dispose();
     }
 }

@@ -11,6 +11,8 @@ public sealed class CloudflareR2StorageProvider : ICloudStorageProvider
 {
     private readonly DriveConfig _config;
     private readonly AmazonS3Client _s3;
+    private readonly AmazonS3Client _s3Transfer;
+    private readonly TimeSpan _stallTimeout;
     private readonly string _bucket;
 
     public CloudflareR2StorageProvider(DriveConfig config)
@@ -19,9 +21,12 @@ public sealed class CloudflareR2StorageProvider : ICloudStorageProvider
         _bucket = config.R2BucketName.Trim();
         var secret = CredentialProtector.Unprotect(config.EncryptedR2SecretAccessKey).Trim();
         _s3 = CreateR2Client(config.R2AccountId.Trim(), config.R2AccessKeyId.Trim(), secret, config.TimeoutSeconds);
+        // The SDK timeout covers a whole upload, so uploads use a no-progress timeout instead.
+        _s3Transfer = CreateR2Client(config.R2AccountId.Trim(), config.R2AccessKeyId.Trim(), secret, config.TimeoutSeconds, TimeSpan.FromDays(7));
+        _stallTimeout = TransferWatchdog.StallTimeoutFor(config.TimeoutSeconds);
     }
 
-    public static AmazonS3Client CreateR2Client(string accountId, string accessKeyId, string secretAccessKey, int timeoutSeconds = 100)
+    public static AmazonS3Client CreateR2Client(string accountId, string accessKeyId, string secretAccessKey, int timeoutSeconds = 100, TimeSpan? requestTimeout = null)
     {
         if (string.IsNullOrWhiteSpace(accountId))
             throw new ArgumentException("Cloudflare R2 Account ID is required.", nameof(accountId));
@@ -32,7 +37,7 @@ public sealed class CloudflareR2StorageProvider : ICloudStorageProvider
             ServiceURL = $"https://{accountId.Trim()}.r2.cloudflarestorage.com",
             ForcePathStyle = true,
             AuthenticationRegion = "auto",
-            Timeout = TimeSpan.FromSeconds(Math.Clamp(timeoutSeconds, 10, 600))
+            Timeout = requestTimeout ?? TimeSpan.FromSeconds(Math.Clamp(timeoutSeconds, 10, 600))
         };
 
         return new AmazonS3Client(credentials, s3Config);
@@ -218,7 +223,8 @@ public sealed class CloudflareR2StorageProvider : ICloudStorageProvider
     {
         var key = ToObjectKey(virtualPath, isDirectory: false);
         using var resp = await _s3.GetObjectAsync(_bucket, key, cancellationToken);
-        await resp.ResponseStream.CopyToAsync(destination, cancellationToken);
+        using var watchdog = new TransferWatchdog(_stallTimeout, cancellationToken);
+        await watchdog.CopyAsync(resp.ResponseStream, destination);
     }
 
     public async Task<int> ReadFileRangeAsync(
@@ -241,14 +247,8 @@ public sealed class CloudflareR2StorageProvider : ICloudStorageProvider
         {
             using var resp = await _s3.GetObjectAsync(getReq, cancellationToken);
             using var s = resp.ResponseStream;
-            int totalRead = 0;
-            while (totalRead < count)
-            {
-                int read = await s.ReadAsync(buffer.AsMemory(bufferOffset + totalRead, count - totalRead), cancellationToken);
-                if (read == 0) break;
-                totalRead += read;
-            }
-            return totalRead;
+            using var watchdog = new TransferWatchdog(_stallTimeout, cancellationToken);
+            return await watchdog.ReadUpToAsync(s, buffer.AsMemory(bufferOffset, count));
         }
         catch (AmazonS3Exception ex) when (ex.StatusCode == HttpStatusCode.RequestedRangeNotSatisfiable)
         {
@@ -260,16 +260,17 @@ public sealed class CloudflareR2StorageProvider : ICloudStorageProvider
     {
         var key = ToObjectKey(virtualPath, isDirectory: false);
         source.Position = 0;
+        using var watchdog = new TransferWatchdog(_stallTimeout, cancellationToken);
         var putReq = new PutObjectRequest
         {
             BucketName = _bucket,
             Key = key,
-            InputStream = source,
+            InputStream = new WatchedReadStream(source, watchdog),
             AutoCloseStream = false,
             DisablePayloadSigning = true,
             DisableDefaultChecksumValidation = true
         };
-        await _s3.PutObjectAsync(putReq, cancellationToken);
+        await watchdog.RunAsync(ct => _s3Transfer.PutObjectAsync(putReq, ct));
     }
 
     public async Task CreateDirectoryAsync(string virtualDirectoryPath, CancellationToken cancellationToken = default)
@@ -358,6 +359,7 @@ public sealed class CloudflareR2StorageProvider : ICloudStorageProvider
 
     public void Dispose()
     {
+        _s3Transfer.Dispose();
         _s3.Dispose();
     }
 }
