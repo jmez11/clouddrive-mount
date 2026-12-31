@@ -6,7 +6,7 @@ A native .NET 8 + WinFsp Windows desktop and System Tray application for mountin
 
 Download [the latest release ZIP](https://github.com/jmez11/clouddrive-mount/releases/latest/download/CloudDriveMount-win-x64.zip), extract it, and run `CloudDriveMount.exe`. If the app reports that WinFsp is missing, select **Install Bundled WinFsp Driver**.
 
-The [WinGet submission](https://github.com/microsoft/winget-pkgs/pull/505940) is pending. Once the package appears in the community catalog, install it with WinFsp and launch it from a new terminal.
+Or install it from WinGet, which installs WinFsp as a dependency, then launch it from a new terminal:
 
 ```powershell
 winget install --id OceansideVR.CloudDriveMount --exact --source winget
